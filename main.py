@@ -1,37 +1,53 @@
 from fastmcp import FastMCP
+from contextlib import asynccontextmanager
+
 import os
-import sqlite3
+import asyncio
 import aiosqlite
+import aiofiles
 import tempfile
 import json
 
-# File paths
+
+# ==========================
+# FILE PATHS
+# ==========================
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Use a writable directory for SQLite
 DB_PATH = os.getenv(
     "EXPENSE_DB_PATH",
     os.path.join(tempfile.gettempdir(), "expenses.db")
 )
 
-CATEGORIES_PATH = os.path.join(BASE_DIR, "categories.json")
+CATEGORIES_PATH = os.path.join(
+    BASE_DIR,
+    "categories.json"
+)
 
 print(f"Database path: {DB_PATH}")
 
-mcp = FastMCP("ExpenseTracker")
 
+# ==========================
+# DATABASE INITIALIZATION
+# ==========================
 
-# Initialize database
-def init_db():
+async def init_db():
     try:
-        os.makedirs(
+
+        # Create the database directory without blocking
+        await asyncio.to_thread(
+            os.makedirs,
             os.path.dirname(os.path.abspath(DB_PATH)),
             exist_ok=True
         )
 
-        with sqlite3.connect(DB_PATH, timeout=30) as c:
+        async with aiosqlite.connect(
+            DB_PATH,
+            timeout=30
+        ) as c:
 
-            c.execute("""
+            await c.execute("""
                 CREATE TABLE IF NOT EXISTS expenses(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     date TEXT NOT NULL,
@@ -42,7 +58,7 @@ def init_db():
                 )
             """)
 
-            c.commit()
+            await c.commit()
 
         print("Database initialized successfully")
 
@@ -51,10 +67,34 @@ def init_db():
         raise
 
 
-init_db()
+# ==========================
+# SERVER LIFESPAN
+# ==========================
+
+@asynccontextmanager
+async def lifespan(server: FastMCP):
+
+    print("Starting Expense Tracker server...")
+
+    await init_db()
+
+    try:
+        yield {}
+    finally:
+        print("Expense Tracker server shutting down...")
 
 
-# Tool 1: Add expense
+# Initialize MCP server
+mcp = FastMCP(
+    "ExpenseTracker",
+    lifespan=lifespan
+)
+
+
+# ==========================
+# TOOL 1: ADD EXPENSE
+# ==========================
+
 @mcp.tool()
 async def add_expense(
     date: str,
@@ -63,22 +103,32 @@ async def add_expense(
     subcategory: str = "",
     note: str = ""
 ):
-    """Add a new expense entry to the database."""
+    """Add a new expense entry to the database.
+    Use YYYY-MM-DD format for the date.
+    """
 
     try:
-        async with aiosqlite.connect(DB_PATH, timeout=30) as c:
 
-            cur = await c.execute(
+        async with aiosqlite.connect(
+            DB_PATH,
+            timeout=30
+        ) as c:
+
+            async with c.execute(
                 """
                 INSERT INTO expenses(
-                    date, amount, category, subcategory, note
+                    date,
+                    amount,
+                    category,
+                    subcategory,
+                    note
                 )
                 VALUES (?, ?, ?, ?, ?)
                 """,
                 (date, amount, category, subcategory, note)
-            )
+            ) as cur:
 
-            expense_id = cur.lastrowid
+                expense_id = cur.lastrowid
 
             await c.commit()
 
@@ -89,57 +139,83 @@ async def add_expense(
             }
 
     except Exception as e:
+
         return {
             "status": "error",
             "message": f"Database error: {str(e)}"
         }
 
 
-# Tool 2: List expenses
+# ==========================
+# TOOL 2: LIST EXPENSES
+# ==========================
+
 @mcp.tool()
 async def list_expenses(
     start_date: str,
     end_date: str
 ):
-    """List expense entries within an inclusive date range."""
+    """List expenses within an inclusive date range.
+    Use YYYY-MM-DD format for both dates.
+    """
 
     try:
-        async with aiosqlite.connect(DB_PATH, timeout=30) as c:
+
+        async with aiosqlite.connect(
+            DB_PATH,
+            timeout=30
+        ) as c:
 
             c.row_factory = aiosqlite.Row
 
-            cur = await c.execute(
+            async with c.execute(
                 """
-                SELECT id, date, amount, category, subcategory, note
+                SELECT
+                    id,
+                    date,
+                    amount,
+                    category,
+                    subcategory,
+                    note
                 FROM expenses
                 WHERE date BETWEEN ? AND ?
                 ORDER BY date DESC, id DESC
                 """,
                 (start_date, end_date)
-            )
+            ) as cur:
 
-            rows = await cur.fetchall()
+                rows = await cur.fetchall()
 
             return [dict(row) for row in rows]
 
     except Exception as e:
+
         return {
             "status": "error",
             "message": f"Error listing expenses: {str(e)}"
         }
 
 
-# Tool 3: Summarize expenses
+# ==========================
+# TOOL 3: SUMMARIZE EXPENSES
+# ==========================
+
 @mcp.tool()
 async def summarize(
     start_date: str,
     end_date: str,
     category: str | None = None
 ):
-    """Summarize expenses by category within a date range."""
+    """Summarize expenses by category within a date range.
+    Use YYYY-MM-DD format for both dates.
+    """
 
     try:
-        async with aiosqlite.connect(DB_PATH, timeout=30) as c:
+
+        async with aiosqlite.connect(
+            DB_PATH,
+            timeout=30
+        ) as c:
 
             c.row_factory = aiosqlite.Row
 
@@ -163,25 +239,29 @@ async def summarize(
                 ORDER BY total_amount DESC
             """
 
-            cur = await c.execute(query, params)
+            async with c.execute(query, params) as cur:
 
-            rows = await cur.fetchall()
+                rows = await cur.fetchall()
 
             return [dict(row) for row in rows]
 
     except Exception as e:
+
         return {
             "status": "error",
             "message": f"Error summarizing expenses: {str(e)}"
         }
 
 
-# Resource: Expense categories
+# ==========================
+# RESOURCE: CATEGORIES
+# ==========================
+
 @mcp.resource(
     "expense:///categories",
     mime_type="application/json"
 )
-def categories():
+async def categories():
     """Return available expense categories."""
 
     default_categories = {
@@ -200,22 +280,41 @@ def categories():
     }
 
     try:
-        with open(CATEGORIES_PATH, "r", encoding="utf-8") as f:
-            return f.read()
+
+        async with aiofiles.open(
+            CATEGORIES_PATH,
+            mode="r",
+            encoding="utf-8"
+        ) as f:
+
+            return await f.read()
 
     except FileNotFoundError:
-        return json.dumps(default_categories, indent=2)
+
+        return json.dumps(
+            default_categories,
+            indent=2
+        )
 
     except Exception as e:
+
         return json.dumps({
             "error": f"Could not load categories: {str(e)}"
         })
 
 
-# Start the MCP server
-if __name__ == "__main__":
-    mcp.run(
+# ==========================
+# START MCP SERVER
+# ==========================
+
+async def main():
+
+    await mcp.run_async(
         transport="http",
         host="0.0.0.0",
         port=8000
     )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
