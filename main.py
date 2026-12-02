@@ -2,12 +2,18 @@ from fastmcp import FastMCP
 import os
 import sqlite3
 import aiosqlite
+import tempfile
 import json
 
-# Set database and categories file paths
+# File paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-DB_PATH = os.path.join(BASE_DIR, "expenses.db")
+# Use a writable directory for SQLite
+DB_PATH = os.getenv(
+    "EXPENSE_DB_PATH",
+    os.path.join(tempfile.gettempdir(), "expenses.db")
+)
+
 CATEGORIES_PATH = os.path.join(BASE_DIR, "categories.json")
 
 print(f"Database path: {DB_PATH}")
@@ -18,9 +24,12 @@ mcp = FastMCP("ExpenseTracker")
 # Initialize database
 def init_db():
     try:
-        with sqlite3.connect(DB_PATH) as c:
+        os.makedirs(
+            os.path.dirname(os.path.abspath(DB_PATH)),
+            exist_ok=True
+        )
 
-            c.execute("PRAGMA journal_mode=WAL")
+        with sqlite3.connect(DB_PATH, timeout=30) as c:
 
             c.execute("""
                 CREATE TABLE IF NOT EXISTS expenses(
@@ -45,7 +54,7 @@ def init_db():
 init_db()
 
 
-# Tool 1: Add an expense
+# Tool 1: Add expense
 @mcp.tool()
 async def add_expense(
     date: str,
@@ -57,7 +66,7 @@ async def add_expense(
     """Add a new expense entry to the database."""
 
     try:
-        async with aiosqlite.connect(DB_PATH) as c:
+        async with aiosqlite.connect(DB_PATH, timeout=30) as c:
 
             cur = await c.execute(
                 """
@@ -80,12 +89,6 @@ async def add_expense(
             }
 
     except Exception as e:
-        if "readonly" in str(e).lower():
-            return {
-                "status": "error",
-                "message": "Database is read-only. Check file permissions."
-            }
-
         return {
             "status": "error",
             "message": f"Database error: {str(e)}"
@@ -101,7 +104,9 @@ async def list_expenses(
     """List expense entries within an inclusive date range."""
 
     try:
-        async with aiosqlite.connect(DB_PATH) as c:
+        async with aiosqlite.connect(DB_PATH, timeout=30) as c:
+
+            c.row_factory = aiosqlite.Row
 
             cur = await c.execute(
                 """
@@ -113,11 +118,9 @@ async def list_expenses(
                 (start_date, end_date)
             )
 
-            cols = [d[0] for d in cur.description]
-
             rows = await cur.fetchall()
 
-            return [dict(zip(cols, row)) for row in rows]
+            return [dict(row) for row in rows]
 
     except Exception as e:
         return {
@@ -136,7 +139,9 @@ async def summarize(
     """Summarize expenses by category within a date range."""
 
     try:
-        async with aiosqlite.connect(DB_PATH) as c:
+        async with aiosqlite.connect(DB_PATH, timeout=30) as c:
+
+            c.row_factory = aiosqlite.Row
 
             query = """
                 SELECT
@@ -153,15 +158,16 @@ async def summarize(
                 query += " AND category = ?"
                 params.append(category)
 
-            query += " GROUP BY category ORDER BY total_amount DESC"
+            query += """
+                GROUP BY category
+                ORDER BY total_amount DESC
+            """
 
             cur = await c.execute(query, params)
 
-            cols = [d[0] for d in cur.description]
-
             rows = await cur.fetchall()
 
-            return [dict(zip(cols, row)) for row in rows]
+            return [dict(row) for row in rows]
 
     except Exception as e:
         return {
@@ -206,7 +212,7 @@ def categories():
         })
 
 
-# Start MCP server
+# Start the MCP server
 if __name__ == "__main__":
     mcp.run(
         transport="http",
